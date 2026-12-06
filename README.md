@@ -1,6 +1,5 @@
-**CONFIDENTIAL**
-
-# Office Lafada
+# office-app-
+this is for test purpose
 
 Office Lafada is a cross-platform Flutter app (Android, iOS, web, Windows) for employees and students: a social feed, organisation groups with announcements and polls, an anonymous Confession Zone, Smart Mail (five ready-to-send emails from a rough thought), one-to-one chat with friend requests, voice and video calls, notifications, and a profile area with settings and an activity log.
 
@@ -192,3 +191,7 @@ firestore.rules, storage.rules, firestore.indexes.json, firebase.json, .firebase
 Codebase size: 108 Dart files (about 21,800 lines) in `lib/`, and 13 TypeScript modules in `functions/src/`.
 
 **CONFIDENTIAL**
+=======
+# office-app-
+this is for test perpose 
+>>>>>>> aaec707538c70f7cf2b4f118e314a95b1412da28
