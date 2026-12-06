@@ -1,0 +1,505 @@
+rules_version = '2';
+
+// Office Lafada Firestore rules. Deny by default; each match block grants
+// exactly the "Client may" column of docs/DATA_CONTRACT.md. Everything else
+// is written by Cloud Functions through the Admin SDK, which bypasses rules.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helpers ----------
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function me() {
+      return request.auth.uid;
+    }
+
+    function isOwner(userId) {
+      return signedIn() && me() == userId;
+    }
+
+    // Verified through Google (token claim) or through the server email code.
+    function isVerified() {
+      return signedIn() && (
+        request.auth.token.email_verified == true ||
+        get(/databases/$(database)/documents/users/$(me())).data.get('emailVerified', false) == true
+      );
+    }
+
+    function isAdmin() {
+      return signedIn() && request.auth.token.admin == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function hasOnlyKeys(keys) {
+      return incoming().keys().hasOnly(keys);
+    }
+
+    function hasAllKeys(keys) {
+      return incoming().keys().hasAll(keys);
+    }
+
+    function changedOnly(keys) {
+      return incoming().diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function isStr(v, minLen, maxLen) {
+      return v is string && v.size() >= minLen && v.size() <= maxLen;
+    }
+
+    function optStr(data, key, maxLen) {
+      return !(key in data) || isStr(data[key], 0, maxLen);
+    }
+
+    function isBool(v) {
+      return v is bool;
+    }
+
+    function userDoc(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data;
+    }
+
+    function blockedBy(uid, other) {
+      return other in userDoc(uid).get('blockedUsers', []);
+    }
+
+    // ---------- Users (private) ----------
+
+    function validSettings(s) {
+      return s is map
+        && s.keys().hasOnly(['pushEnabled', 'pushCategories', 'privateProfile', 'themeMode', 'language'])
+        && (!('pushEnabled' in s) || s.pushEnabled is bool)
+        && (!('privateProfile' in s) || s.privateProfile is bool)
+        && (!('themeMode' in s) || s.themeMode in ['light', 'dark', 'system'])
+        && (!('language' in s) || isStr(s.language, 2, 10))
+        && (!('pushCategories' in s) || (
+          s.pushCategories is map
+          && s.pushCategories.keys().hasOnly(['likes', 'groups', 'messages', 'friends', 'calls'])
+          && s.pushCategories.values().hasOnly([true, false])
+        ));
+    }
+
+    function validTokens(v) {
+      return v is list && v.size() <= 20;
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+
+      // Created once by the owner, unverified. Allowed before verification.
+      allow create: if isOwner(userId)
+        && hasOnlyKeys(['uid', 'email', 'age', 'friends', 'blockedUsers', 'blockedPosterKeys',
+                        'hasSeenWalkthrough', 'emailVerified', 'settings', 'fcmTokens', 'createdAt'])
+        && hasAllKeys(['uid', 'email', 'age', 'emailVerified', 'createdAt'])
+        && incoming().uid == userId
+        // Google accounts arrive verified; everyone else starts unverified.
+        && (incoming().emailVerified == false
+            || (incoming().emailVerified == true && request.auth.token.email_verified == true))
+        && isStr(incoming().email, 3, 254)
+        && incoming().age is int && incoming().age >= 13 && incoming().age <= 100
+        && (!('friends' in incoming()) || incoming().friends == [])
+        && (!('blockedPosterKeys' in incoming()) || incoming().blockedPosterKeys == [])
+        && (!('blockedUsers' in incoming()) || incoming().blockedUsers == [])
+        && (!('hasSeenWalkthrough' in incoming()) || isBool(incoming().hasSeenWalkthrough))
+        && (!('settings' in incoming()) || validSettings(incoming().settings))
+        && (!('fcmTokens' in incoming()) || validTokens(incoming().fcmTokens))
+        && incoming().createdAt == request.time;
+
+      allow update: if isOwner(userId) && isVerified()
+        && changedOnly(['age', 'hasSeenWalkthrough', 'settings', 'fcmTokens', 'blockedUsers', 'email'])
+        // Email may only be synced to the address Auth has confirmed (PRD PF-03).
+        && (!incoming().diff(resource.data).affectedKeys().hasAny(['email'])
+            || incoming().email == request.auth.token.email)
+        && incoming().age is int && incoming().age >= 13 && incoming().age <= 100
+        && (!('hasSeenWalkthrough' in incoming()) || isBool(incoming().hasSeenWalkthrough))
+        && (!('settings' in incoming()) || validSettings(incoming().settings))
+        && (!('fcmTokens' in incoming()) || validTokens(incoming().fcmTokens))
+        && (!('blockedUsers' in incoming()) || (incoming().blockedUsers is list && incoming().blockedUsers.size() <= 1000));
+
+      allow delete: if false;
+
+      match /memberships/{groupId} {
+        allow read: if isOwner(userId);
+      }
+
+      match /groupInvites/{groupId} {
+        allow read: if isOwner(userId);
+      }
+
+      match /savedConfessions/{confessionId} {
+        allow read: if isOwner(userId);
+        allow delete: if isOwner(userId) && isVerified();
+      }
+
+      match /drafts/{draftId} {
+        allow read: if isOwner(userId);
+        allow delete: if isOwner(userId) && isVerified();
+        allow create, update: if isOwner(userId) && isVerified()
+          && hasOnlyKeys(['originalText', 'refinedText', 'tone', 'category', 'updatedAt'])
+          && isStr(incoming().originalText, 0, 8000)
+          && isStr(incoming().refinedText, 0, 16000)
+          && isStr(incoming().tone, 0, 60)
+          && isStr(incoming().category, 0, 30)
+          && incoming().updatedAt == request.time;
+      }
+    }
+
+    // ---------- Public profiles and usernames ----------
+
+    function validProfile(userId) {
+      return hasOnlyKeys(['uid', 'name', 'nameLower', 'username', 'usernameLower', 'bio', 'role',
+                          'organization', 'profilePicUrl', 'privateProfile', 'friendCount',
+                          'postCount', 'lastSeen'])
+        && hasAllKeys(['uid', 'name', 'nameLower', 'username', 'usernameLower'])
+        && incoming().uid == userId
+        && isStr(incoming().name, 1, 60)
+        && incoming().nameLower == incoming().name.lower()
+        && incoming().usernameLower is string
+        && incoming().usernameLower.matches('^[a-z0-9_.]{3,30}$')
+        && incoming().username is string
+        && incoming().username.lower() == '@' + incoming().usernameLower
+        && optStr(incoming(), 'bio', 300)
+        && (!('role' in incoming()) || incoming().role in ['student', 'employee'])
+        && optStr(incoming(), 'organization', 100)
+        && optStr(incoming(), 'profilePicUrl', 1000)
+        && (!('privateProfile' in incoming()) || isBool(incoming().privateProfile))
+        && (!('lastSeen' in incoming()) || incoming().lastSeen is timestamp)
+        // The username must be claimed by this user (same batch or earlier).
+        && getAfter(/databases/$(database)/documents/usernames/$(incoming().usernameLower)).data.uid == userId;
+    }
+
+    match /public_profiles/{userId} {
+      allow read: if signedIn();
+      allow create: if isOwner(userId) && validProfile(userId)
+        && incoming().get('friendCount', 0) == 0
+        && incoming().get('postCount', 0) == 0;
+      allow update: if isOwner(userId) && isVerified() && validProfile(userId)
+        && !incoming().diff(resource.data).affectedKeys().hasAny(['uid', 'friendCount', 'postCount']);
+      allow delete: if false;
+    }
+
+    match /usernames/{usernameLower} {
+      // Single-document get is open so registration can check availability
+      // before the Auth user exists. Listing needs a signed-in user.
+      allow get: if true;
+      allow list: if signedIn();
+      // Create only applies to a missing document; an existing claim is an update.
+      allow create: if signedIn()
+        && usernameLower.matches('^[a-z0-9_.]{3,30}$')
+        && hasOnlyKeys(['uid'])
+        && incoming().uid == me();
+      allow delete: if signedIn() && resource.data.uid == me();
+      allow update: if false;
+    }
+
+    // ---------- Posts ----------
+
+    function postExists(postId) {
+      return exists(/databases/$(database)/documents/posts/$(postId));
+    }
+
+    match /posts/{postId} {
+      allow read: if signedIn() && resource.data.hidden == false;
+
+      allow create: if isVerified()
+        && hasOnlyKeys(['authorId', 'authorName', 'authorAvatar', 'authorRole', 'authorOrg', 'text',
+                        'mediaType', 'mediaUrl', 'mediaPath', 'likeCount', 'commentCount',
+                        'reportCount', 'hidden', 'createdAt'])
+        && hasAllKeys(['authorId', 'authorName', 'text', 'mediaType', 'likeCount', 'commentCount',
+                       'reportCount', 'hidden', 'createdAt'])
+        && incoming().authorId == me()
+        && isStr(incoming().authorName, 1, 60)
+        && optStr(incoming(), 'authorAvatar', 1000)
+        && optStr(incoming(), 'authorRole', 20)
+        && optStr(incoming(), 'authorOrg', 100)
+        && isStr(incoming().text, 0, 2000)
+        && incoming().mediaType in ['none', 'image', 'video']
+        && optStr(incoming(), 'mediaUrl', 1000)
+        && (!('mediaPath' in incoming()) || incoming().mediaPath == ''
+            || (incoming().mediaPath is string
+                && incoming().mediaPath.matches('posts/' + me() + '/' + postId + '/[^/]{1,200}')))
+        && (incoming().mediaType != 'none' || incoming().text.size() > 0)
+        && incoming().likeCount == 0
+        && incoming().commentCount == 0
+        && incoming().reportCount == 0
+        && incoming().hidden == false
+        && incoming().createdAt == request.time;
+
+      allow delete: if isVerified() && resource.data.authorId == me();
+      allow update: if false;
+
+      match /likes/{likeUid} {
+        allow read: if isOwner(likeUid);
+        allow create: if isOwner(likeUid) && isVerified() && postExists(postId)
+          && hasOnlyKeys(['uid', 'postId', 'createdAt'])
+          && incoming().uid == me()
+          && incoming().postId == postId
+          && incoming().createdAt == request.time;
+        allow delete: if isOwner(likeUid) && isVerified();
+      }
+
+      match /comments/{commentId} {
+        allow read: if signedIn();
+        allow create: if isVerified() && postExists(postId)
+          && hasOnlyKeys(['postId', 'authorId', 'authorName', 'authorAvatar', 'text', 'createdAt'])
+          && hasAllKeys(['postId', 'authorId', 'authorName', 'text', 'createdAt'])
+          && incoming().postId == postId
+          && incoming().authorId == me()
+          && isStr(incoming().authorName, 1, 60)
+          && optStr(incoming(), 'authorAvatar', 1000)
+          && isStr(incoming().text, 1, 1000)
+          && incoming().createdAt == request.time;
+        allow delete: if isVerified() && resource.data.authorId == me();
+      }
+
+      match /reports/{reporterUid} {
+        // Create only: a second report by the same uid is an update and is denied.
+        allow create: if isOwner(reporterUid) && isVerified() && postExists(postId)
+          && hasOnlyKeys(['reason', 'createdAt'])
+          && isStr(incoming().reason, 0, 200)
+          && incoming().createdAt == request.time;
+      }
+    }
+
+    // Collection-group reads for My Activity.
+    match /{path=**}/likes/{likeUid} {
+      allow read: if signedIn() && resource.data.uid == me();
+    }
+
+    match /{path=**}/comments/{commentId} {
+      allow read: if signedIn();
+    }
+
+    // ---------- Groups ----------
+
+    function memberDoc(groupId) {
+      return /databases/$(database)/documents/groups/$(groupId)/members/$(me());
+    }
+
+    function isMember(groupId) {
+      return signedIn() && exists(memberDoc(groupId));
+    }
+
+    function roleIn(groupId, roles) {
+      return isMember(groupId) && get(memberDoc(groupId)).data.role in roles;
+    }
+
+    match /groups/{groupId} {
+      allow read: if signedIn();
+
+      match /members/{memberUid} {
+        allow read: if isMember(groupId);
+      }
+
+      match /joinRequests/{requesterUid} {
+        allow read: if isOwner(requesterUid) || roleIn(groupId, ['owner', 'admin']);
+      }
+
+      match /announcements/{announcementId} {
+        allow read: if isMember(groupId);
+        allow create: if isVerified() && isMember(groupId)
+          && (roleIn(groupId, ['owner', 'admin'])
+              || get(/databases/$(database)/documents/groups/$(groupId)).data.membersCanPost == true)
+          && hasOnlyKeys(['authorId', 'authorName', 'title', 'content', 'mediaType', 'mediaUrl', 'createdAt'])
+          && hasAllKeys(['authorId', 'authorName', 'title', 'content', 'createdAt'])
+          && incoming().authorId == me()
+          && isStr(incoming().authorName, 1, 60)
+          && isStr(incoming().title, 1, 120)
+          && isStr(incoming().content, 0, 4000)
+          && (!('mediaType' in incoming()) || incoming().mediaType in ['none', 'image', 'video'])
+          && optStr(incoming(), 'mediaUrl', 1000)
+          && incoming().createdAt == request.time;
+      }
+
+      match /polls/{pollId} {
+        allow read: if isMember(groupId);
+        allow create: if isVerified() && isMember(groupId)
+          && hasOnlyKeys(['question', 'category', 'options', 'voteCounts', 'totalVotes', 'imageUrl',
+                          'creatorId', 'anonymous', 'createdAt'])
+          && hasAllKeys(['question', 'category', 'options', 'voteCounts', 'totalVotes', 'creatorId',
+                         'anonymous', 'createdAt'])
+          && isStr(incoming().question, 1, 300)
+          && incoming().category in ['mood', 'hr_scenario', 'employee_vs_management', 'truth_bomb', 'weekly_challenge']
+          && incoming().options is list
+          && incoming().options.size() >= 2 && incoming().options.size() <= 5
+          && incoming().voteCounts is map
+          && incoming().voteCounts.keys().hasOnly(['0', '1', '2', '3', '4'])
+          && incoming().voteCounts.values().hasOnly([0])
+          && incoming().totalVotes == 0
+          && optStr(incoming(), 'imageUrl', 1000)
+          && incoming().creatorId == me()
+          && incoming().anonymous == (incoming().category == 'hr_scenario')
+          && incoming().createdAt == request.time;
+
+        match /votes/{voterUid} {
+          allow read: if isOwner(voterUid);
+          // One vote per member: create only, never update or delete.
+          allow create: if isOwner(voterUid) && isVerified() && isMember(groupId)
+            && hasOnlyKeys(['option', 'createdAt'])
+            && incoming().option is int
+            && incoming().option >= 0
+            && incoming().option < get(/databases/$(database)/documents/groups/$(groupId)/polls/$(pollId)).data.options.size()
+            && incoming().createdAt == request.time;
+          allow update, delete: if false;
+        }
+      }
+    }
+
+    // ---------- Confessions (server writes only) ----------
+
+    match /confessions/{confessionId} {
+      allow read: if signedIn() && resource.data.hidden == false;
+      allow write: if false;
+
+      match /reactions/{reactorUid} {
+        allow read: if isOwner(reactorUid);
+        allow create, update: if isOwner(reactorUid) && isVerified()
+          && exists(/databases/$(database)/documents/confessions/$(confessionId))
+          && hasOnlyKeys(['type'])
+          && incoming().type in ['laugh', 'sad', 'skull', 'handshake', 'fire'];
+        allow delete: if isOwner(reactorUid) && isVerified();
+      }
+
+      match /comments/{commentId} {
+        allow read: if signedIn();
+        allow write: if false;
+      }
+
+      match /reports/{reporterUid} {
+        allow create: if isOwner(reporterUid) && isVerified()
+          && exists(/databases/$(database)/documents/confessions/$(confessionId))
+          && hasOnlyKeys(['reason', 'createdAt'])
+          && isStr(incoming().reason, 0, 200)
+          && incoming().createdAt == request.time;
+      }
+    }
+
+    match /confession_owners/{confessionId} {
+      allow read, write: if false;
+    }
+
+    // ---------- Chats ----------
+
+    function chatData(chatId) {
+      return get(/databases/$(database)/documents/chats/$(chatId)).data;
+    }
+
+    function isParticipant(chatId) {
+      return signedIn() && me() in chatData(chatId).participants;
+    }
+
+    function otherParticipant(chatId) {
+      return chatData(chatId).participants[0] == me()
+        ? chatData(chatId).participants[1]
+        : chatData(chatId).participants[0];
+    }
+
+    match /chats/{chatId} {
+      allow read: if signedIn() && me() in resource.data.participants;
+      // A participant may only reset their own unread counter to zero.
+      allow update: if isVerified() && me() in resource.data.participants
+        && changedOnly(['unread'])
+        && incoming().unread.diff(resource.data.unread).affectedKeys().hasOnly([me()])
+        && incoming().unread[me()] == 0;
+      allow create, delete: if false;
+
+      match /messages/{messageId} {
+        allow read: if isParticipant(chatId);
+        allow create: if isVerified() && isParticipant(chatId)
+          && hasOnlyKeys(['senderId', 'type', 'text', 'imageUrl', 'seen', 'createdAt'])
+          && hasAllKeys(['senderId', 'type', 'seen', 'createdAt'])
+          && incoming().senderId == me()
+          && incoming().type in ['text', 'emoji', 'image']
+          && optStr(incoming(), 'text', 4000)
+          && optStr(incoming(), 'imageUrl', 1000)
+          && incoming().seen == false
+          && incoming().createdAt == request.time
+          && !blockedBy(otherParticipant(chatId), me());
+        // Only the recipient marks a message as seen.
+        allow update: if isVerified() && isParticipant(chatId)
+          && resource.data.senderId != me()
+          && changedOnly(['seen'])
+          && incoming().seen == true;
+        allow delete: if false;
+      }
+    }
+
+    // ---------- Friend requests (callables write) ----------
+
+    match /friend_requests/{requestId} {
+      allow read: if signedIn() && (resource.data.from == me() || resource.data.to == me());
+      allow write: if false;
+    }
+
+    // ---------- Notifications (functions write) ----------
+
+    match /notifications/{userId}/items/{itemId} {
+      allow read: if isOwner(userId);
+      allow update: if isOwner(userId) && isVerified()
+        && changedOnly(['read'])
+        && incoming().read is bool;
+      allow delete: if isOwner(userId) && isVerified();
+      allow create: if false;
+    }
+
+    // ---------- Calls ----------
+
+    match /calls/{callId} {
+      allow read: if signedIn()
+        && (resource.data.callerId == me() || resource.data.calleeId == me());
+
+      allow create: if isVerified()
+        && hasOnlyKeys(['callerId', 'callerName', 'callerAvatar', 'calleeId', 'chatId', 'channel',
+                        'isVideo', 'status', 'createdAt', 'updatedAt'])
+        && hasAllKeys(['callerId', 'calleeId', 'chatId', 'channel', 'isVideo', 'status', 'createdAt'])
+        && incoming().callerId == me()
+        && incoming().calleeId is string
+        && incoming().calleeId != me()
+        && isStr(incoming().channel, 1, 63)
+        && optStr(incoming(), 'callerName', 60)
+        && optStr(incoming(), 'callerAvatar', 1000)
+        && isBool(incoming().isVideo)
+        && incoming().status == 'ringing'
+        && incoming().createdAt == request.time
+        && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)
+        && incoming().chatId is string
+        && chatData(incoming().chatId).participants.hasAll([me(), incoming().calleeId])
+        && incoming().calleeId in userDoc(me()).get('friends', [])
+        && !blockedBy(incoming().calleeId, me());
+
+      allow update: if isVerified()
+        && (resource.data.callerId == me() || resource.data.calleeId == me())
+        && changedOnly(['status', 'updatedAt'])
+        && incoming().status in ['accepted', 'declined', 'ended']
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // ---------- Moderation and server-only collections ----------
+
+    match /reports/{reportId} {
+      allow read: if isAdmin();
+      allow update: if isAdmin()
+        && changedOnly(['status'])
+        && incoming().status in ['open', 'resolved'];
+    }
+
+    match /admin_log/{logId} {
+      allow read: if isAdmin();
+    }
+
+    match /email_codes/{userId} {
+      allow read, write: if false;
+    }
+
+    match /rate_limits/{key} {
+      allow read, write: if false;
+    }
+  }
+}

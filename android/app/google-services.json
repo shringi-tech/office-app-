@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "13653187220",
+    "project_id": "office-lafada-app-39827",
+    "storage_bucket": "office-lafada-app-39827.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:13653187220:android:bc8ce6070371faeb15b281",
+        "android_client_info": {
+          "package_name": "com.smarttransport.smart_transport"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCNke-_O3VwOgsnQgMYgFxxhaloZgTJsGk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

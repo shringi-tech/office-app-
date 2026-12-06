@@ -1,0 +1,65 @@
+rules_version = '2';
+
+// Office Lafada Storage rules. Deny by default. Each user writes only into
+// their own path; chat and group uploads also require participation or
+// membership. Images up to 10 MB, videos up to 100 MB.
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function isVerified() {
+      return signedIn() && (
+        request.auth.token.email_verified == true ||
+        firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('emailVerified', false) == true
+      );
+    }
+
+    function isImage() {
+      return request.resource.contentType.matches('image/.*')
+        && request.resource.size <= 10 * 1024 * 1024;
+    }
+
+    function isVideo() {
+      return request.resource.contentType.matches('video/.*')
+        && request.resource.size <= 100 * 1024 * 1024;
+    }
+
+    function isMedia() {
+      return isImage() || isVideo();
+    }
+
+    // Avatars may be uploaded during registration, before verification.
+    match /users/{uid}/avatar/{file} {
+      allow read: if signedIn();
+      allow create, update: if isOwner(uid) && isImage();
+      allow delete: if isOwner(uid);
+    }
+
+    match /posts/{uid}/{postId}/{file} {
+      allow read: if signedIn();
+      allow create, update: if isOwner(uid) && isVerified() && isMedia();
+      allow delete: if isOwner(uid) && isVerified();
+    }
+
+    match /chats/{chatId}/{uid}/{file} {
+      allow read: if signedIn();
+      allow create, update: if isOwner(uid) && isVerified() && isMedia()
+        && request.auth.uid in firestore.get(/databases/(default)/documents/chats/$(chatId)).data.participants;
+      allow delete: if isOwner(uid) && isVerified();
+    }
+
+    match /groups/{groupId}/{uid}/{file} {
+      allow read: if signedIn();
+      allow create, update: if isOwner(uid) && isVerified() && isMedia()
+        && firestore.exists(/databases/(default)/documents/groups/$(groupId)/members/$(uid));
+      allow delete: if isOwner(uid) && isVerified();
+    }
+  }
+}

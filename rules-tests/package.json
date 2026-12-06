@@ -1,0 +1,19 @@
+{
+  "name": "office-lafada-rules-tests",
+  "private": true,
+  "description": "Firestore and Storage security rules tests (emulator based)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "firebase emulators:exec --only firestore --project demo-office-lafada \"node --test test/rules.test.ts\"",
+    "test:only": "node --test test/rules.test.ts"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.2",
+    "@types/node": "^22.0.0",
+    "firebase": "^12.19.0",
+    "firebase-tools": "^15.36.0"
+  }
+}
